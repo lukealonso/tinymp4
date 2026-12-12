@@ -1,0 +1,20 @@
+[package]
+name = "tinymp4"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Minimal NVENC H.264 encoder, RFC 9639 verbatim FLAC encoder, and fast-start ISOBMFF MP4 muxer"
+repository = "https://github.com/lukealonso/tinymp4"
+homepage = "https://github.com/lukealonso/tinymp4"
+readme = "README.md"
+keywords = ["mp4", "nvenc", "h264", "flac", "video"]
+categories = ["multimedia::encoding", "multimedia::video", "multimedia::audio"]
+
+[features]
+default = ["nvenc"]
+nvenc = ["dep:libloading"]
+
+[dependencies]
+libloading = { version = "0.8.9", optional = true }
+thiserror = "2.0"
