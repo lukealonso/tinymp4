@@ -177,8 +177,126 @@ pub fn encode_verbatim_flac(audio: AudioPcmF32<'_>) -> Result<EncodedFlacClip> {
     })
 }
 
+/// Streaming RFC 9639 verbatim 16-bit FLAC encoder using variable-blocksize framing.
+///
+/// Emits a standard `fLaC` + `STREAMINFO` header (`total_samples = 0` per RFC 9639 §8.2)
+/// followed by one or more `SUBFRAME_VERBATIM` frames per pushed planar `f32` chunk.
+pub struct FlacStreamEncoder {
+    sample_rate: u32,
+    channels: u8,
+    samples_emitted: u64,
+}
+
+impl FlacStreamEncoder {
+    /// Validate stream geometry and construct a streaming FLAC encoder.
+    pub fn new(sample_rate: u32, channels: u8) -> Result<Self> {
+        if channels == 0 || channels > 8 {
+            return Err(Error::InvalidInput(format!(
+                "audio channels must be in 1..=8, got {channels}"
+            )));
+        }
+        if sample_rate == 0 || sample_rate > MAX_SAMPLE_RATE {
+            return Err(Error::InvalidInput(format!(
+                "audio sample_rate must be in 1..={MAX_SAMPLE_RATE}, got {sample_rate}"
+            )));
+        }
+        Ok(Self {
+            sample_rate,
+            channels,
+            samples_emitted: 0,
+        })
+    }
+
+    /// Emit the 42-byte `fLaC` stream marker and `STREAMINFO` metadata block.
+    pub fn header(&self) -> Result<Vec<u8>> {
+        let streaminfo = build_streaminfo(
+            16,
+            DEFAULT_BLOCK_SIZE as u16,
+            0,
+            0,
+            self.sample_rate,
+            self.channels,
+            16,
+            0,
+        )?;
+        let mut out = Vec::with_capacity(4 + 4 + 34);
+        out.extend_from_slice(b"fLaC");
+        out.extend_from_slice(&[0x80, 0x00, 0x00, 34]);
+        out.extend_from_slice(&streaminfo);
+        Ok(out)
+    }
+
+    /// Encode one planar `f32` chunk (`[C, S]`) into variable-blocksize FLAC frame bytes.
+    /// Returns an empty `Vec` if `planar` is empty.
+    pub fn push_chunk(&mut self, planar: &[f32]) -> Result<Vec<u8>> {
+        if planar.is_empty() {
+            return Ok(Vec::new());
+        }
+        let channels = usize::from(self.channels);
+        if !planar.len().is_multiple_of(channels) {
+            return Err(Error::InvalidInput(format!(
+                "planar audio length {} is not divisible by channel count {}",
+                planar.len(),
+                self.channels
+            )));
+        }
+        let chunk_samples = planar.len() / channels;
+        let (sr_code, extra_sr) = encode_sample_rate(self.sample_rate);
+        let ch_assign = self.channels - 1;
+        let bps_code = 0x04u8;
+
+        let mut out = Vec::with_capacity(
+            chunk_samples.div_ceil(DEFAULT_BLOCK_SIZE) * 18 + channels * (1 + chunk_samples * 2),
+        );
+        let mut pos = 0usize;
+        while pos < chunk_samples {
+            let n = DEFAULT_BLOCK_SIZE.min(chunk_samples - pos);
+            let (bs_code, extra_bs) = encode_block_size(n);
+            let frame_start = out.len();
+            out.push(0xFF);
+            out.push(0xF9); // Sync code + variable blocksize strategy (1).
+            out.push((bs_code << 4) | sr_code);
+            out.push((ch_assign << 4) | (bps_code << 1));
+            encode_utf8_number(self.samples_emitted, &mut out)?;
+            match extra_bs {
+                ExtraBlockSize::None => {}
+                ExtraBlockSize::U8(v) => out.push(v),
+                ExtraBlockSize::U16(v) => out.extend_from_slice(&v.to_be_bytes()),
+            }
+            match extra_sr {
+                ExtraSampleRate::None => {}
+                ExtraSampleRate::U16(v) => out.extend_from_slice(&v.to_be_bytes()),
+            }
+            let header_crc = crc8(&out[frame_start..]);
+            out.push(header_crc);
+
+            for ch in 0..channels {
+                let ch_offset = ch * chunk_samples + pos;
+                let samples = &planar[ch_offset..ch_offset + n];
+                out.push(0x02);
+                for &s in samples {
+                    let q = f32_to_i16(s);
+                    out.extend_from_slice(&q.to_be_bytes());
+                }
+            }
+            let frame_crc = crc16(&out[frame_start..]);
+            out.extend_from_slice(&frame_crc.to_be_bytes());
+
+            self.samples_emitted = self.samples_emitted.checked_add(n as u64).ok_or_else(|| {
+                Error::InvalidInput("streaming FLAC sample count overflow".to_owned())
+            })?;
+            pos += n;
+        }
+        Ok(out)
+    }
+
+    pub fn samples_emitted(&self) -> u64 {
+        self.samples_emitted
+    }
+}
+
 #[inline]
-fn f32_to_i16(sample: f32) -> i16 {
+pub(crate) fn f32_to_i16(sample: f32) -> i16 {
     if !sample.is_finite() {
         return 0;
     }
@@ -263,9 +381,17 @@ fn encode_utf8_number(val: u64, out: &mut Vec<u8>) -> Result<()> {
         out.push(0x80 | (((val >> 12) & 0x3F) as u8));
         out.push(0x80 | (((val >> 6) & 0x3F) as u8));
         out.push(0x80 | ((val & 0x3F) as u8));
+    } else if val < (1u64 << 36) {
+        out.push(0xFE);
+        out.push(0x80 | (((val >> 30) & 0x3F) as u8));
+        out.push(0x80 | (((val >> 24) & 0x3F) as u8));
+        out.push(0x80 | (((val >> 18) & 0x3F) as u8));
+        out.push(0x80 | (((val >> 12) & 0x3F) as u8));
+        out.push(0x80 | (((val >> 6) & 0x3F) as u8));
+        out.push(0x80 | ((val & 0x3F) as u8));
     } else {
         return Err(Error::InvalidInput(
-            "FLAC frame number exceeds 31-bit RFC 9639 limit".to_owned(),
+            "FLAC coded number exceeds 36-bit RFC 9639 limit".to_owned(),
         ));
     }
     Ok(())
@@ -450,5 +576,45 @@ mod tests {
             planar: &[0.0; 15],
         })
         .is_err());
+    }
+
+    #[test]
+    fn streams_variable_blocksize_flac_chunks() {
+        let mut enc = FlacStreamEncoder::new(24_000, 1).unwrap();
+        let mut stream = enc.header().unwrap();
+        assert_eq!(&stream[0..4], b"fLaC");
+        let chunk1: Vec<f32> = (0..1920)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 24_000.0).sin() * 0.4)
+            .collect();
+        let chunk2: Vec<f32> = (1920..2500)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 24_000.0).sin() * 0.4)
+            .collect();
+        stream.extend_from_slice(&enc.push_chunk(&chunk1).unwrap());
+        stream.extend_from_slice(&enc.push_chunk(&chunk2).unwrap());
+        assert_eq!(enc.samples_emitted(), 2500);
+
+        if let Ok(status) = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            && status.success()
+        {
+            use std::io::Write;
+            let mut child = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "flac", "-i", "pipe:0", "-f", "s16le", "pipe:1"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(&stream).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "ffmpeg failed decoding streaming FLAC");
+            assert_eq!(output.stdout.len(), 2500 * 2);
+            for (idx, s) in chunk1.iter().chain(chunk2.iter()).enumerate() {
+                let decoded = i16::from_le_bytes([output.stdout[idx * 2], output.stdout[idx * 2 + 1]]);
+                assert_eq!(decoded, f32_to_i16(*s));
+            }
+        }
     }
 }
