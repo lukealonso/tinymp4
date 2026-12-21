@@ -24,15 +24,29 @@ pub enum Error {
     #[cfg(feature = "nvenc")]
     #[error("nvenc encoding failed (drained={drained}): {message}")]
     NvencEncode { drained: bool, message: String },
+
+    #[cfg(feature = "nvdec")]
+    #[error("nvdec unavailable: {0}")]
+    NvdecUnavailable(String),
+
+    #[cfg(feature = "nvdec")]
+    #[error("nvdec session open failed: {0}")]
+    NvdecSessionOpen(String),
+
+    #[cfg(feature = "nvdec")]
+    #[error("nvdec decoding failed (drained={drained}): {message}")]
+    NvdecDecode { drained: bool, message: String },
 }
 
 impl Error {
-    /// Returns `false` when an NVENC CUDA stream failed to confirm drain and the
+    /// Returns `false` when an NVENC or NVDEC CUDA stream failed to confirm drain and the
     /// caller must retain GPU resources and library handles until process exit.
     pub fn is_drained(&self) -> bool {
         match self {
             #[cfg(feature = "nvenc")]
             Self::NvencEncode { drained, .. } => *drained,
+            #[cfg(feature = "nvdec")]
+            Self::NvdecDecode { drained, .. } => *drained,
             _ => true,
         }
     }

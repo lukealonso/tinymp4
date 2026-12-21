@@ -1,12 +1,16 @@
+pub mod demux;
 pub mod error;
 pub mod flac;
 pub mod isom;
 pub mod mux;
 pub mod wav;
 
+#[cfg(feature = "nvdec")]
+pub mod nvdec;
 #[cfg(feature = "nvenc")]
 pub mod nvenc;
 
+pub use demux::{ColorSpace, DemuxLimits, DemuxedH264Track, DemuxedSample, demux_h264_mp4};
 pub use error::{Error, Result};
 pub use flac::{
     AudioPcmF32, EncodedFlacClip, FlacFrame, FlacStreamEncoder, encode_verbatim_flac,
@@ -16,5 +20,7 @@ pub use wav::{
     DecodedWav, decode_wav, encode_pcm_s16le, encode_wav, encode_wav_header, resample_planar_f32,
 };
 
+#[cfg(feature = "nvdec")]
+pub use nvdec::{DecodeConfig, DecodedNv12Frame, KeepAction, NvdecCapabilities, NvdecLibrary};
 #[cfg(feature = "nvenc")]
 pub use nvenc::{H264EncodeConfig, Nv12ClipInput, NvencCapabilities, NvencLibrary};
