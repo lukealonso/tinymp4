@@ -12,8 +12,9 @@ keywords = ["mp4", "nvenc", "h264", "flac", "video"]
 categories = ["multimedia::encoding", "multimedia::video", "multimedia::audio"]
 
 [features]
-default = ["nvenc"]
+default = ["nvenc", "nvdec"]
 nvenc = ["dep:libloading"]
+nvdec = ["dep:libloading"]
 
 [dependencies]
 libloading = { version = "0.8.9", optional = true }

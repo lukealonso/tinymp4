@@ -923,6 +923,12 @@ impl TimeToSampleBox {
         let mut c = Cursor::new(data);
         c.read_fullbox()?;
         let count = c.read_u32()? as usize;
+        if count > c.remaining().len() / 8 {
+            return Err(Error::Isom(format!(
+                "stts entry count {count} exceeds payload ({} bytes)",
+                c.remaining().len()
+            )));
+        }
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             entries.push(TimeToSampleEntry {
@@ -957,6 +963,12 @@ impl SyncSampleBox {
         let mut c = Cursor::new(data);
         c.read_fullbox()?;
         let count = c.read_u32()? as usize;
+        if count > c.remaining().len() / 4 {
+            return Err(Error::Isom(format!(
+                "stss entry count {count} exceeds payload ({} bytes)",
+                c.remaining().len()
+            )));
+        }
         let mut sample_numbers = Vec::with_capacity(count);
         for _ in 0..count {
             sample_numbers.push(c.read_u32()?);
@@ -996,6 +1008,12 @@ impl SampleToChunkBox {
         let mut c = Cursor::new(data);
         c.read_fullbox()?;
         let count = c.read_u32()? as usize;
+        if count > c.remaining().len() / 12 {
+            return Err(Error::Isom(format!(
+                "stsc entry count {count} exceeds payload ({} bytes)",
+                c.remaining().len()
+            )));
+        }
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             entries.push(SampleToChunkEntry {
@@ -1033,12 +1051,24 @@ impl SampleSizeBox {
         let constant_size = c.read_u32()?;
         let count = c.read_u32()? as usize;
         let sample_sizes = if constant_size == 0 {
+            if count > c.remaining().len() / 4 {
+                return Err(Error::Isom(format!(
+                    "stsz entry count {count} exceeds payload ({} bytes)",
+                    c.remaining().len()
+                )));
+            }
             let mut sizes = Vec::with_capacity(count);
             for _ in 0..count {
                 sizes.push(c.read_u32()?);
             }
             sizes
         } else {
+            const MAX_MATERIALIZED_UNIFORM_SAMPLES: usize = 16_777_216;
+            if count > MAX_MATERIALIZED_UNIFORM_SAMPLES {
+                return Err(Error::Isom(format!(
+                    "stsz uniform sample count {count} exceeds materialization cap"
+                )));
+            }
             vec![constant_size; count]
         };
         Ok(Self { sample_sizes })
@@ -1067,6 +1097,12 @@ impl ChunkOffsetBox {
         let mut c = Cursor::new(data);
         c.read_fullbox()?;
         let count = c.read_u32()? as usize;
+        if count > c.remaining().len() / 4 {
+            return Err(Error::Isom(format!(
+                "stco entry count {count} exceeds payload ({} bytes)",
+                c.remaining().len()
+            )));
+        }
         let mut offsets = Vec::with_capacity(count);
         for _ in 0..count {
             offsets.push(c.read_u32()?);
@@ -1097,6 +1133,12 @@ impl ChunkLargeOffsetBox {
         let mut c = Cursor::new(data);
         c.read_fullbox()?;
         let count = c.read_u32()? as usize;
+        if count > c.remaining().len() / 8 {
+            return Err(Error::Isom(format!(
+                "co64 entry count {count} exceeds payload ({} bytes)",
+                c.remaining().len()
+            )));
+        }
         let mut offsets = Vec::with_capacity(count);
         for _ in 0..count {
             offsets.push(c.read_u64()?);
