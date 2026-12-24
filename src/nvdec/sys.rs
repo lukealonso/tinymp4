@@ -16,6 +16,7 @@ pub type CUvideoctxlock = *mut c_void;
 pub type CUvideotimestamp = i64;
 
 pub const CUDA_SUCCESS: CUresult = 0;
+pub const CUDA_ERROR_OUT_OF_MEMORY: CUresult = 2;
 
 // cudaVideoCodec
 pub const CUDA_VIDEO_CODEC_H264: c_uint = 4;
@@ -112,6 +113,26 @@ pub struct CUVIDDECODECREATEINFO {
 }
 
 impl Default for CUVIDDECODECREATEINFO {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CUVIDRECONFIGUREDECODERINFO {
+    pub ulWidth: c_uint,
+    pub ulHeight: c_uint,
+    pub ulTargetWidth: c_uint,
+    pub ulTargetHeight: c_uint,
+    pub ulNumDecodeSurfaces: c_uint,
+    pub reserved1: [c_uint; 12],
+    pub display_area: RectShort,
+    pub target_rect: RectShort,
+    pub reserved2: [c_uint; 11],
+}
+
+impl Default for CUVIDRECONFIGUREDECODERINFO {
     fn default() -> Self {
         unsafe { std::mem::zeroed() }
     }
@@ -255,6 +276,8 @@ pub type CuvidParseVideoData =
 pub type CuvidDestroyVideoParser = unsafe extern "system" fn(CUvideoparser) -> CUresult;
 pub type CuvidCreateDecoder =
     unsafe extern "system" fn(*mut CUvideodecoder, *mut CUVIDDECODECREATEINFO) -> CUresult;
+pub type CuvidReconfigureDecoder =
+    unsafe extern "system" fn(CUvideodecoder, *mut CUVIDRECONFIGUREDECODERINFO) -> CUresult;
 pub type CuvidDestroyDecoder = unsafe extern "system" fn(CUvideodecoder) -> CUresult;
 pub type CuvidDecodePicture = unsafe extern "system" fn(CUvideodecoder, *mut c_void) -> CUresult;
 pub type CuvidMapVideoFrame64 = unsafe extern "system" fn(
@@ -267,9 +290,9 @@ pub type CuvidMapVideoFrame64 = unsafe extern "system" fn(
 pub type CuvidUnmapVideoFrame64 =
     unsafe extern "system" fn(CUvideodecoder, c_ulonglong) -> CUresult;
 
-// Compile-time ABI layout verification on 64-bit LP64 Unix targets (matching gcc against
-// NVIDIA Video Codec SDK `dynlink_cuviddec.h` / `dynlink_nvcuvid.h`).
-#[cfg(all(target_pointer_width = "64", unix))]
+// Compile-time ABI layout verification on 64-bit targets (matching NVIDIA Video Codec SDK
+// `dynlink_cuviddec.h` / `dynlink_nvcuvid.h` across LP64 Unix and LLP64 Windows).
+#[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<CUVIDDECODECAPS>() == 88);
     assert!(align_of::<CUVIDDECODECAPS>() == 4);
@@ -280,18 +303,15 @@ const _: () = {
     assert!(offset_of!(CUVIDDECODECAPS, nMinWidth) == 40);
     assert!(offset_of!(CUVIDDECODECAPS, nMinHeight) == 42);
 
-    assert!(size_of::<CUVIDDECODECREATEINFO>() == 176);
-    assert!(align_of::<CUVIDDECODECREATEINFO>() == 8);
-    assert!(offset_of!(CUVIDDECODECREATEINFO, CodecType) == 24);
-    assert!(offset_of!(CUVIDDECODECREATEINFO, ChromaFormat) == 28);
-    assert!(offset_of!(CUVIDDECODECREATEINFO, ulCreationFlags) == 32);
-    assert!(offset_of!(CUVIDDECODECREATEINFO, display_area) == 80);
-    assert!(offset_of!(CUVIDDECODECREATEINFO, OutputFormat) == 88);
-    assert!(offset_of!(CUVIDDECODECREATEINFO, ulTargetWidth) == 96);
-    assert!(offset_of!(CUVIDDECODECREATEINFO, ulNumOutputSurfaces) == 112);
-    assert!(offset_of!(CUVIDDECODECREATEINFO, vidLock) == 120);
-    assert!(offset_of!(CUVIDDECODECREATEINFO, target_rect) == 128);
-    assert!(offset_of!(CUVIDDECODECREATEINFO, enableHistogram) == 136);
+    assert!(size_of::<CUVIDRECONFIGUREDECODERINFO>() == 128);
+    assert!(align_of::<CUVIDRECONFIGUREDECODERINFO>() == 4);
+    assert!(offset_of!(CUVIDRECONFIGUREDECODERINFO, ulWidth) == 0);
+    assert!(offset_of!(CUVIDRECONFIGUREDECODERINFO, ulHeight) == 4);
+    assert!(offset_of!(CUVIDRECONFIGUREDECODERINFO, ulTargetWidth) == 8);
+    assert!(offset_of!(CUVIDRECONFIGUREDECODERINFO, ulTargetHeight) == 12);
+    assert!(offset_of!(CUVIDRECONFIGUREDECODERINFO, ulNumDecodeSurfaces) == 16);
+    assert!(offset_of!(CUVIDRECONFIGUREDECODERINFO, display_area) == 68);
+    assert!(offset_of!(CUVIDRECONFIGUREDECODERINFO, target_rect) == 76);
 
     assert!(size_of::<CUVIDPROCPARAMS>() == 264);
     assert!(align_of::<CUVIDPROCPARAMS>() == 8);
@@ -313,12 +333,6 @@ const _: () = {
     assert!(align_of::<CUVIDPARSERDISPINFO>() == 8);
     assert!(offset_of!(CUVIDPARSERDISPINFO, timestamp) == 16);
 
-    assert!(size_of::<CUVIDSOURCEDATAPACKET>() == 32);
-    assert!(align_of::<CUVIDSOURCEDATAPACKET>() == 8);
-    assert!(offset_of!(CUVIDSOURCEDATAPACKET, payload_size) == 8);
-    assert!(offset_of!(CUVIDSOURCEDATAPACKET, payload) == 16);
-    assert!(offset_of!(CUVIDSOURCEDATAPACKET, timestamp) == 24);
-
     assert!(size_of::<CUVIDPARSERPARAMS>() == 136);
     assert!(align_of::<CUVIDPARSERPARAMS>() == 8);
     assert!(offset_of!(CUVIDPARSERPARAMS, ulMaxDisplayDelay) == 16);
@@ -328,4 +342,50 @@ const _: () = {
     assert!(offset_of!(CUVIDPARSERPARAMS, pfnDecodePicture) == 56);
     assert!(offset_of!(CUVIDPARSERPARAMS, pfnDisplayPicture) == 64);
     assert!(offset_of!(CUVIDPARSERPARAMS, pExtVideoInfo) == 128);
+};
+
+// LP64 Unix (`c_ulong` = 8 bytes).
+#[cfg(all(target_pointer_width = "64", unix))]
+const _: () = {
+    assert!(size_of::<CUVIDDECODECREATEINFO>() == 176);
+    assert!(align_of::<CUVIDDECODECREATEINFO>() == 8);
+    assert!(offset_of!(CUVIDDECODECREATEINFO, CodecType) == 24);
+    assert!(offset_of!(CUVIDDECODECREATEINFO, ChromaFormat) == 28);
+    assert!(offset_of!(CUVIDDECODECREATEINFO, ulCreationFlags) == 32);
+    assert!(offset_of!(CUVIDDECODECREATEINFO, display_area) == 80);
+    assert!(offset_of!(CUVIDDECODECREATEINFO, OutputFormat) == 88);
+    assert!(offset_of!(CUVIDDECODECREATEINFO, ulTargetWidth) == 96);
+    assert!(offset_of!(CUVIDDECODECREATEINFO, ulNumOutputSurfaces) == 112);
+    assert!(offset_of!(CUVIDDECODECREATEINFO, vidLock) == 120);
+    assert!(offset_of!(CUVIDDECODECREATEINFO, target_rect) == 128);
+    assert!(offset_of!(CUVIDDECODECREATEINFO, enableHistogram) == 136);
+
+    assert!(size_of::<CUVIDSOURCEDATAPACKET>() == 32);
+    assert!(align_of::<CUVIDSOURCEDATAPACKET>() == 8);
+    assert!(offset_of!(CUVIDSOURCEDATAPACKET, payload_size) == 8);
+    assert!(offset_of!(CUVIDSOURCEDATAPACKET, payload) == 16);
+    assert!(offset_of!(CUVIDSOURCEDATAPACKET, timestamp) == 24);
+};
+
+// LLP64 Windows (`c_ulong` = 4 bytes).
+#[cfg(all(target_pointer_width = "64", windows))]
+const _: () = {
+    assert!(size_of::<CUVIDDECODECREATEINFO>() == 112);
+    assert!(align_of::<CUVIDDECODECREATEINFO>() == 8);
+    assert!(offset_of!(CUVIDDECODECREATEINFO, CodecType) == 12);
+    assert!(offset_of!(CUVIDDECODECREATEINFO, ChromaFormat) == 16);
+    assert!(offset_of!(CUVIDDECODECREATEINFO, ulCreationFlags) == 20);
+    assert!(offset_of!(CUVIDDECODECREATEINFO, display_area) == 44);
+    assert!(offset_of!(CUVIDDECODECREATEINFO, OutputFormat) == 52);
+    assert!(offset_of!(CUVIDDECODECREATEINFO, ulTargetWidth) == 60);
+    assert!(offset_of!(CUVIDDECODECREATEINFO, ulNumOutputSurfaces) == 68);
+    assert!(offset_of!(CUVIDDECODECREATEINFO, vidLock) == 72);
+    assert!(offset_of!(CUVIDDECODECREATEINFO, target_rect) == 80);
+    assert!(offset_of!(CUVIDDECODECREATEINFO, enableHistogram) == 88);
+
+    assert!(size_of::<CUVIDSOURCEDATAPACKET>() == 24);
+    assert!(align_of::<CUVIDSOURCEDATAPACKET>() == 8);
+    assert!(offset_of!(CUVIDSOURCEDATAPACKET, payload_size) == 4);
+    assert!(offset_of!(CUVIDSOURCEDATAPACKET, payload) == 8);
+    assert!(offset_of!(CUVIDSOURCEDATAPACKET, timestamp) == 16);
 };

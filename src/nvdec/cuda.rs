@@ -1,4 +1,5 @@
 use std::ffi::{c_int, c_uint, c_void};
+use std::sync::{Mutex, OnceLock};
 
 use libloading::Library;
 
@@ -8,6 +9,104 @@ const CUDA_SUCCESS: c_int = 0;
 const CU_MEMORYTYPE_HOST: c_uint = 1;
 const CU_MEMORYTYPE_DEVICE: c_uint = 2;
 const CU_STREAM_NON_BLOCKING: c_uint = 1;
+
+/// Process-wide once-cell whose initialization remains retryable after transient load errors.
+struct RetryableOnce<T> {
+    value: OnceLock<T>,
+    init: Mutex<()>,
+}
+
+impl<T> RetryableOnce<T> {
+    const fn new() -> Self {
+        Self {
+            value: OnceLock::new(),
+            init: Mutex::new(()),
+        }
+    }
+
+    fn get_or_try_init<E>(&self, init: impl FnOnce() -> std::result::Result<T, E>) -> std::result::Result<&T, E> {
+        if let Some(value) = self.value.get() {
+            return Ok(value);
+        }
+        let _guard = self.init.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(value) = self.value.get() {
+            return Ok(value);
+        }
+        let value = init()?;
+        assert!(
+            self.value.set(value).is_ok(),
+            "RetryableOnce initialized while holding its init mutex"
+        );
+        Ok(self.value.get().expect("RetryableOnce was just initialized"))
+    }
+}
+
+static CUDA_LIBRARY: RetryableOnce<Library> = RetryableOnce::new();
+static NVCUVID_LIBRARY: RetryableOnce<Library> = RetryableOnce::new();
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn open_pinned_system_library(name: &str) -> std::result::Result<Library, libloading::Error> {
+    // glibc/Linux ABI constants on x86_64 and aarch64 (`<bits/dlfcn.h>`).
+    const RTLD_LAZY: c_int = 0x00001;
+    const RTLD_LOCAL: c_int = 0x00000;
+    const RTLD_NODELETE: c_int = 0x01000;
+    // SAFETY: Caller supplies a system NVIDIA shared library soname. Passing `RTLD_NODELETE`
+    // prevents `dlclose` from unloading the DSO mid-process even if another in-process component
+    // opens and closes a separate handle.
+    unsafe {
+        libloading::os::unix::Library::open(Some(name), RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE)
+            .map(Library::from)
+    }
+}
+
+#[cfg(all(
+    unix,
+    not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))
+))]
+fn open_pinned_system_library(name: &str) -> std::result::Result<Library, libloading::Error> {
+    // SAFETY: Retaining the returned `Library` in a `'static` `RetryableOnce` prevents `dlclose`.
+    unsafe { Library::new(name) }
+}
+
+#[cfg(windows)]
+fn open_pinned_system_library(name: &str) -> std::result::Result<Library, libloading::Error> {
+    // Win32 `LOAD_LIBRARY_SEARCH_SYSTEM32` (`<libloaderapi.h>`).
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    // SAFETY: Restricting lookup to System32 prevents DLL search-order hijacking, and retaining
+    // the returned `Library` in a `'static` `RetryableOnce` prevents `FreeLibrary`.
+    unsafe {
+        libloading::os::windows::Library::load_with_flags(name, LOAD_LIBRARY_SEARCH_SYSTEM32)
+            .map(Library::from)
+    }
+}
+
+/// Load and permanently pin `libcuda.so.1` (or `nvcuda.dll` on Windows) for the process lifetime.
+pub(crate) fn cuda_library() -> Result<&'static Library> {
+    #[cfg(target_os = "windows")]
+    let lib_name = "nvcuda.dll";
+    #[cfg(not(target_os = "windows"))]
+    let lib_name = "libcuda.so.1";
+
+    CUDA_LIBRARY
+        .get_or_try_init(|| open_pinned_system_library(lib_name))
+        .map_err(|e| Error::NvdecUnavailable(format!("failed to load CUDA driver {lib_name}: {e}")))
+}
+
+/// Load and permanently pin `libnvcuvid.so.1` (or `nvcuvid.dll` on Windows) for the process lifetime.
+pub(crate) fn nvcuvid_library() -> Result<&'static Library> {
+    #[cfg(target_os = "windows")]
+    let lib_name = "nvcuvid.dll";
+    #[cfg(not(target_os = "windows"))]
+    let lib_name = "libnvcuvid.so.1";
+
+    NVCUVID_LIBRARY
+        .get_or_try_init(|| open_pinned_system_library(lib_name))
+        .map_err(|e| {
+            Error::NvdecUnavailable(format!(
+                "failed to load {lib_name} (ensure an NVDEC-capable GPU and, in containers, NVIDIA 'video' capability): {e}"
+            ))
+        })
+}
 
 #[repr(C)]
 struct CudaMemcpy2D {
@@ -36,8 +135,8 @@ type CuStreamDestroy = unsafe extern "system" fn(*mut c_void) -> c_int;
 type CuMemcpy2DAsync = unsafe extern "system" fn(*const CudaMemcpy2D, *mut c_void) -> c_int;
 type CuStreamSynchronize = unsafe extern "system" fn(*mut c_void) -> c_int;
 
+#[derive(Clone, Copy)]
 pub(crate) struct CudaDriver {
-    _library: Library,
     ctx_push: CuCtxPushCurrent,
     ctx_pop: CuCtxPopCurrent,
     stream_create: CuStreamCreate,
@@ -46,20 +145,13 @@ pub(crate) struct CudaDriver {
     stream_sync: CuStreamSynchronize,
 }
 
-// SAFETY: CUDA driver function pointers are process-global and thread-safe.
+// SAFETY: CUDA driver function pointers reside in a process-pinned library and are thread-safe.
 unsafe impl Send for CudaDriver {}
 unsafe impl Sync for CudaDriver {}
 
 impl CudaDriver {
     pub(crate) fn load() -> Result<Self> {
-        #[cfg(target_os = "windows")]
-        let lib_name = "nvcuda.dll";
-        #[cfg(not(target_os = "windows"))]
-        let lib_name = "libcuda.so.1";
-
-        let library = unsafe { Library::new(lib_name) }.map_err(|e| {
-            Error::NvdecUnavailable(format!("failed to load CUDA driver {lib_name}: {e}"))
-        })?;
+        let library = cuda_library()?;
 
         macro_rules! load_sym {
             ($name:literal, $ty:ty) => {{
@@ -75,21 +167,13 @@ impl CudaDriver {
             }};
         }
 
-        let ctx_push = load_sym!("cuCtxPushCurrent_v2", CuCtxPushCurrent);
-        let ctx_pop = load_sym!("cuCtxPopCurrent_v2", CuCtxPopCurrent);
-        let stream_create = load_sym!("cuStreamCreate", CuStreamCreate);
-        let stream_destroy = load_sym!("cuStreamDestroy_v2", CuStreamDestroy);
-        let memcpy_2d_async = load_sym!("cuMemcpy2DAsync_v2", CuMemcpy2DAsync);
-        let stream_sync = load_sym!("cuStreamSynchronize", CuStreamSynchronize);
-
         Ok(Self {
-            _library: library,
-            ctx_push,
-            ctx_pop,
-            stream_create,
-            stream_destroy,
-            memcpy_2d_async,
-            stream_sync,
+            ctx_push: load_sym!("cuCtxPushCurrent_v2", CuCtxPushCurrent),
+            ctx_pop: load_sym!("cuCtxPopCurrent_v2", CuCtxPopCurrent),
+            stream_create: load_sym!("cuStreamCreate", CuStreamCreate),
+            stream_destroy: load_sym!("cuStreamDestroy_v2", CuStreamDestroy),
+            memcpy_2d_async: load_sym!("cuMemcpy2DAsync_v2", CuMemcpy2DAsync),
+            stream_sync: load_sym!("cuStreamSynchronize", CuStreamSynchronize),
         })
     }
 
