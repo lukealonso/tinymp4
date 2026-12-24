@@ -21,6 +21,9 @@ pub use wav::{
 };
 
 #[cfg(feature = "nvdec")]
-pub use nvdec::{DecodeConfig, DecodedNv12Frame, KeepAction, NvdecCapabilities, NvdecLibrary};
+pub use nvdec::{
+    DEFAULT_PERSISTENT_DECODE_SURFACES, DecodeConfig, DecodedNv12Frame, KeepAction,
+    NvdecCapabilities, NvdecLibrary, PersistentNvdecConfig, PersistentNvdecSession,
+};
 #[cfg(feature = "nvenc")]
 pub use nvenc::{H264EncodeConfig, Nv12ClipInput, NvencCapabilities, NvencLibrary};
